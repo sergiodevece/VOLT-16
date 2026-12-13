@@ -175,7 +175,7 @@ function setup({ junoControls = [], junoToggles = [], junoArpGates = [], synthCo
   vm.runInContext(source.replace(/\ninitialize\(\);\s*$/, "") + `
     globalThis.api = { state, engine, diagnostics, scheduler, startTransport, stopTransport, switchTab, scopeLoop,
       queuePlayhead, handleComputerJunoKeyDown, handleComputerJunoKeyUp, releaseAllComputerJunoKeys, releaseAllJunoInputKeys,
-      bindJunoControls, bindSynthControls, bindDirectControls, bindTransport, applyDirectControl, toggleDirectMute, requestSnareBreak, scheduleStep,
+      bindJunoControls, bindSynthControls, bindDirectControls, bindTransport, applyDirectControl, toggleDirectMute, requestSnareBreak, requestKickBreak, scheduleStep,
       bindCoalescedRange, flushCoalescedControls, flushCoalescedControl, renderPlayhead, renderDirectControls, applyJunoControl,
       renderJunoControls, renderSynthControls, handleVisibilityChange, refreshVisualVisibility, updateMeterAnimation, getVisualMode, getVisualDiagnostics, renderReductionMeter,
       buildArpSequence, scheduleArpeggiator, getJunoArpNotes, getBassFollowSourceNotes, getLowestBassFollowRootMidi,
@@ -1134,26 +1134,26 @@ test("BASS FOLLOW transport initialization uses the effective root and repeated 
   assert.equal(scheduled.length, beforeScheduled, "FOLLOW toggles do not add bass events until a future scheduler step");
 });
 
-test("BREAK SNARE starts on the next safe quarter-note boundary and ONLY replaces future pattern drums", async () => {
+test("BREAK SNARE waits through steps 1–15 and starts only on the next safe bar boundary", async () => {
   const { state, engine, requestSnareBreak, scheduleStep } = setup();
   await engine.init();
   const hits = [];
   engine.scheduleDrum = (track, time, level, velocity) => { if (level > 0) hits.push({ track, time, level, velocity }); };
   engine.scheduleBass = () => {};
   state.playing = true;
-  state.snareBreak.mode = "ONLY";
+  state.breakMode = "ONLY";
   const patterns = JSON.stringify(state.drumPattern);
   const transport = { bpm: state.bpm, step: state.currentStep, bass: JSON.stringify(state.bassPattern), juno: JSON.stringify(state.juno), mutes: JSON.stringify(state.mutes) };
 
   requestSnareBreak();
   assert.equal(state.snareBreak.status, "armed");
-  scheduleStep(5, 3.25);
-  assert.equal(state.snareBreak.status, "armed", "a non-quarter step must leave the break armed");
+  for (let step = 1; step < 16; step += 1) scheduleStep(step, 3 + step * 0.02);
+  assert.equal(state.snareBreak.status, "armed", "every step before the next time 1 must leave the break armed");
   assert.equal(hits.some((hit) => hit.velocity !== undefined), false);
-  scheduleStep(8, 3.375);
+  scheduleStep(0, 3.375);
 
   assert.equal(state.snareBreak.status, "active");
-  assert.equal(state.snareBreak.startStep, 8);
+  assert.equal(state.snareBreak.startStep, 0);
   assert.equal(state.snareBreak.startTime, 3.375);
   assert.deepEqual(hits.at(-1), { track: "snare", time: 3.375, level: 1, velocity: 50 / 127 });
   assert.equal(JSON.stringify(state.drumPattern), patterns);
@@ -1172,7 +1172,7 @@ test("BREAK SNARE ADD retains pattern hits and each duration restores them after
     engine.scheduleDrum = (track, time, level, velocity) => { if (level > 0) hits.push({ track, time, level, velocity }); };
     engine.scheduleBass = () => {};
     state.playing = true;
-    state.snareBreak.mode = "ADD";
+    state.breakMode = "ADD";
     state.snareBreak.bars = bars;
     const patterns = JSON.stringify(state.drumPattern);
     requestSnareBreak();
@@ -1197,7 +1197,7 @@ test("BREAK SNARE ADD retains pattern hits and each duration restores them after
   }
 });
 
-test("BREAK SNARE cancellation takes effect on the next safe quarter-note boundary without persistent growth", async () => {
+test("BREAK SNARE cancellation takes effect on the next time 1 without persistent growth", async () => {
   const { state, engine, ctx, callbacks, requestSnareBreak, scheduleStep } = setup();
   await engine.init();
   const hits = [];
@@ -1211,19 +1211,472 @@ test("BREAK SNARE cancellation takes effect on the next safe quarter-note bounda
 
   for (let index = 0; index < 80; index += 1) {
     requestSnareBreak();
-    scheduleStep(0, index * 0.01);
+    scheduleStep(0, index);
     requestSnareBreak();
     const beforePendingCancel = hits.length;
-    scheduleStep(1, index * 0.01 + 0.0025);
-    assert.equal(hits.length - beforePendingCancel, 1, "cancel must keep the break until a quarter-note boundary");
+    for (let step = 1; step < 16; step += 1) scheduleStep(step, index + step * 0.0025);
+    assert.equal(hits.length - beforePendingCancel, 15, "cancel must keep the snare break through the rest of the bar");
     const beforeCancel = hits.length;
-    scheduleStep(4, index * 0.01 + 0.005);
-    assert.equal(hits.length - beforeCancel, normalAtStep(4), "cancel restores pattern at the next safe quarter-note boundary");
+    scheduleStep(0, index + 0.05);
+    assert.equal(hits.length - beforeCancel, normalAtStep(0), "cancel restores pattern at the next safe time 1");
     for (const [id, callback] of [...callbacks]) { callbacks.delete(id); callback(); }
   }
   assert.equal(ctx.created, nodes, "arming or cancelling must not allocate structural audio nodes");
   assert.ok(callbacks.size <= 1, "break adds no timers; an in-flight visual RAF may remain for a queued playhead");
   assert.equal(JSON.stringify(state.drumPattern), patterns);
+});
+
+test("BREAK KICK waits through steps 1–15, then plays one exact ONLY bar from time 1", async () => {
+  const api = setup();
+  await api.engine.init();
+  const { state, engine, requestKickBreak, scheduleStep, elements } = api;
+  const hits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => hits.push({ track, time, level, velocity });
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ONLY";
+  const drumPattern = JSON.stringify(state.drumPattern);
+  const protectedState = JSON.stringify({
+    bpm: state.bpm,
+    playing: state.playing,
+    bassFollow: state.bassFollow,
+    juno: state.juno,
+    mutes: state.mutes,
+    directMutes: state.directMutes,
+    fx: state.fx,
+  });
+
+  requestKickBreak();
+  assert.equal(state.kickBreak.status, "armed");
+  assert.equal(elements.get("kickBreakButton").classList.contains("is-armed"), true);
+  for (let step = 1; step < 16; step += 1) scheduleStep(step, -1 + step * 0.02);
+  assert.equal(state.kickBreak.status, "armed", "every step before the next time 1 leaves BREAK KICK armed");
+  hits.length = 0;
+
+  for (let index = 0; index < 16; index += 1) scheduleStep(index, index);
+  const breakHits = hits.filter((hit) => hit.velocity !== undefined);
+  assert.deepEqual(breakHits.map((hit) => hit.time), [0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15]);
+  assert.equal(breakHits.filter((hit) => hit.time < 8).length, 4, "beats 1–2 contain four eighth-note kicks");
+  assert.equal(breakHits.filter((hit) => hit.time >= 8).length, 8, "beats 3–4 contain eight sixteenth-note kicks");
+  assert.ok(breakHits.every((hit) => hit.track === "kick" && hit.level === 1 && hit.velocity === 0.62));
+  assert.equal(hits.length, 12, "ONLY schedules no normal kick, snare, clap, or hats during the bar");
+  assert.equal(state.kickBreak.status, "idle");
+  assert.equal(elements.get("kickBreakButton").classList.contains("is-active"), false);
+
+  const beforeRestore = hits.length;
+  scheduleStep(0, 16);
+  assert.equal(hits.length - beforeRestore, 5, "the normal five-track pattern route resumes after exactly one bar");
+  assert.equal(JSON.stringify(state.drumPattern), drumPattern);
+  assert.equal(JSON.stringify({
+    bpm: state.bpm,
+    playing: state.playing,
+    bassFollow: state.bassFollow,
+    juno: state.juno,
+    mutes: state.mutes,
+    directMutes: state.directMutes,
+    fx: state.fx,
+  }), protectedState, "BREAK KICK must not alter transport, FOLLOW, J-4, ARP, mutes, or FX");
+});
+
+test("BREAK KICK ADD preserves the normal pattern and adds twelve prudent-velocity hits", async () => {
+  const { state, engine, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const hits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (level > 0) hits.push({ track, time, level, velocity });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  const drumPattern = JSON.stringify(state.drumPattern);
+  const expectedNormalHits = Object.values(state.drumPattern)
+    .reduce((total, pattern) => total + pattern.filter((level) => level > 0).length, 0);
+
+  requestKickBreak();
+  for (let step = 0; step < 16; step += 1) scheduleStep(step, step * 0.1);
+
+  const breakHits = hits.filter((hit) => hit.velocity !== undefined);
+  const normalHits = hits.filter((hit) => hit.velocity === undefined);
+  assert.equal(breakHits.length, 12);
+  assert.ok(breakHits.every((hit) => hit.track === "kick" && hit.velocity === 0.62));
+  assert.equal(normalHits.length, expectedNormalHits, "ADD retains every normal pattern hit");
+  assert.equal(state.kickBreak.status, "idle");
+  assert.equal(JSON.stringify(state.drumPattern), drumPattern);
+});
+
+test("BREAK KICK cancellation remains active until the next time 1", async () => {
+  const api = setup();
+  await api.engine.init();
+  const { state, engine, requestKickBreak, scheduleStep, elements } = api;
+  const hits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => { if (level > 0) hits.push({ track, time, velocity }); };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ONLY";
+
+  requestKickBreak();
+  scheduleStep(0, 0);
+  requestKickBreak();
+  assert.equal(state.kickBreak.status, "cancelRequested");
+  assert.equal(elements.get("kickBreakButton").classList.contains("is-canceling"), true);
+  for (let step = 1; step < 16; step += 1) scheduleStep(step, step * 0.1);
+  assert.equal(hits.some((hit) => hit.time === 0.2 && hit.velocity === 0.62), true,
+    "the active break continues before the cancellation boundary");
+  scheduleStep(0, 1.6);
+  assert.equal(state.kickBreak.status, "idle");
+  assert.equal(hits.some((hit) => hit.time === 1.6 && hit.velocity !== undefined), false,
+    "the break schedules no hit on its cancellation boundary");
+  assert.equal(hits.some((hit) => hit.time === 1.6 && hit.velocity === undefined), true,
+    "the normal pattern resumes on the cancellation boundary");
+});
+
+test("BREAK KICK waits for the last bar of active four- and eight-bar SNARE rolls", async () => {
+  for (const bars of [4, 8]) {
+    const api = setup();
+    await api.engine.init();
+    const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = api;
+    const breakHits = [];
+    engine.scheduleDrum = (track, time, level, velocity) => {
+      if (velocity !== undefined) breakHits.push({ track, time });
+    };
+    engine.scheduleBass = () => {};
+    state.playing = true;
+    state.breakMode = "ADD";
+    state.snareBreak.bars = bars;
+    const drumPattern = JSON.stringify(state.drumPattern);
+
+    requestSnareBreak();
+    scheduleStep(0, 0);
+    requestKickBreak();
+    assert.equal(state.kickBreak.status, "armed");
+    assert.equal(state.kickBreak.waitForSnareLastBar, true);
+    state.breakMode = "ONLY";
+    assert.equal(state.kickBreak.activeMode, "ADD", "LAST BAR wait retains the mode captured when KICK was armed");
+    assert.match(source, /waitForSnareLastBar \? "ARMED · LAST BAR"/,
+      "the linked armed state must render its dedicated LAST BAR label");
+
+    const lastBarStart = (bars - 1) * 16;
+    for (let index = 1; index < lastBarStart; index += 1) scheduleStep(index % 16, index);
+    assert.equal(state.kickBreak.status, "armed", `KICK must wait through the first ${bars - 1} SNARE bars`);
+    assert.equal(breakHits.some((hit) => hit.track === "kick"), false);
+    assert.equal(state.snareBreak.stepsScheduled, lastBarStart);
+
+    scheduleStep(0, lastBarStart);
+    assert.equal(state.kickBreak.status, "active");
+    assert.equal(state.kickBreak.waitForSnareLastBar, false);
+    assert.equal(state.kickBreak.activeMode, "ADD");
+    assert.deepEqual(breakHits.filter((hit) => hit.time === lastBarStart), [
+      { track: "snare", time: lastBarStart },
+      { track: "kick", time: lastBarStart },
+    ], `KICK and SNARE must overlap at the start of bar ${bars}`);
+    assert.equal(JSON.stringify(state.drumPattern), drumPattern);
+  }
+});
+
+test("BREAK KICK can link to the last bar while BREAK SNARE is still armed", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const breakHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (velocity !== undefined) breakHits.push({ track, time });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  state.snareBreak.bars = 4;
+
+  requestSnareBreak();
+  requestKickBreak();
+  assert.equal(state.snareBreak.status, "armed");
+  assert.equal(state.kickBreak.waitForSnareLastBar, true);
+  scheduleStep(0, 0);
+  assert.equal(state.snareBreak.status, "active");
+  assert.equal(state.kickBreak.status, "armed");
+  assert.deepEqual(breakHits.filter((hit) => hit.time === 0), [{ track: "snare", time: 0 }]);
+
+  for (let index = 1; index < 48; index += 1) scheduleStep(index % 16, index);
+  scheduleStep(0, 48);
+  assert.deepEqual(breakHits.filter((hit) => hit.time === 48), [
+    { track: "snare", time: 48 },
+    { track: "kick", time: 48 },
+  ]);
+});
+
+test("one- and two-bar SNARE rolls keep KICK on the next safe time 1", async () => {
+  for (const bars of [1, 2]) {
+    const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+    await engine.init();
+    const breakHits = [];
+    engine.scheduleDrum = (track, time, level, velocity) => {
+      if (velocity !== undefined) breakHits.push({ track, time });
+    };
+    engine.scheduleBass = () => {};
+    state.playing = true;
+    state.breakMode = "ADD";
+    state.snareBreak.bars = bars;
+
+    requestSnareBreak();
+    requestKickBreak();
+    assert.equal(state.kickBreak.waitForSnareLastBar, false);
+    scheduleStep(0, 0);
+    assert.equal(state.snareBreak.status, "active");
+    assert.equal(state.kickBreak.status, "active");
+    assert.deepEqual(breakHits.filter((hit) => hit.time === 0).map((hit) => hit.track), ["snare", "kick"]);
+  }
+});
+
+test("BREAK KICK requested after the SNARE last bar starts waits for the following time 1", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const breakHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (velocity !== undefined) breakHits.push({ track, time });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  state.snareBreak.bars = 4;
+
+  requestSnareBreak();
+  for (let index = 0; index <= 48; index += 1) scheduleStep(index % 16, index);
+  assert.equal(state.snareBreak.stepsScheduled, 49, "the first step of the final SNARE bar is already scheduled");
+  requestKickBreak();
+  assert.equal(state.kickBreak.waitForSnareLastBar, false);
+  for (let index = 49; index < 64; index += 1) scheduleStep(index % 16, index);
+  assert.equal(breakHits.some((hit) => hit.track === "kick"), false, "KICK never backfills the current last bar");
+  scheduleStep(0, 64);
+  assert.equal(state.kickBreak.status, "active");
+  assert.deepEqual(breakHits.filter((hit) => hit.time === 64), [{ track: "kick", time: 64 }]);
+});
+
+test("cancelling BREAK KICK while linked removes the last-bar wait", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const kickHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (track === "kick" && velocity !== undefined) kickHits.push(time);
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.snareBreak.bars = 4;
+
+  requestSnareBreak();
+  scheduleStep(0, 0);
+  requestKickBreak();
+  assert.equal(state.kickBreak.waitForSnareLastBar, true);
+  requestKickBreak();
+  assert.equal(state.kickBreak.status, "cancelRequested");
+  assert.equal(state.kickBreak.waitForSnareLastBar, false);
+  for (let index = 1; index <= 48; index += 1) scheduleStep(index % 16, index);
+  assert.equal(state.kickBreak.status, "idle");
+  assert.deepEqual(kickHits, []);
+});
+
+test("cancelling linked BREAK SNARE releases KICK on the same bar boundary", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const breakHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (velocity !== undefined) breakHits.push({ track, time });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  state.snareBreak.bars = 4;
+
+  requestSnareBreak();
+  scheduleStep(0, 0);
+  requestKickBreak();
+  requestSnareBreak();
+  assert.equal(state.snareBreak.status, "cancelRequested");
+  assert.equal(state.kickBreak.waitForSnareLastBar, true);
+  for (let step = 1; step < 16; step += 1) scheduleStep(step, step);
+  scheduleStep(0, 16);
+
+  assert.equal(state.snareBreak.status, "idle");
+  assert.equal(state.kickBreak.status, "active");
+  assert.equal(state.kickBreak.waitForSnareLastBar, false);
+  assert.deepEqual(breakHits.filter((hit) => hit.time === 16), [{ track: "kick", time: 16 }]);
+});
+
+test("BREAK KICK layers onto an active BREAK SNARE at the next time 1", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const breakHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (velocity !== undefined) breakHits.push({ track, time });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  state.snareBreak.bars = 2;
+
+  requestSnareBreak();
+  scheduleStep(0, 0);
+  for (let step = 1; step < 8; step += 1) scheduleStep(step, step * 0.1);
+  requestKickBreak();
+  assert.equal(state.snareBreak.status, "active", "arming KICK must not cancel an active SNARE");
+  assert.equal(state.kickBreak.status, "armed");
+  for (let step = 8; step < 16; step += 1) scheduleStep(step, step * 0.1);
+  assert.equal(state.snareBreak.status, "active");
+  assert.equal(state.kickBreak.status, "armed");
+  scheduleStep(0, 1.6);
+  assert.equal(state.snareBreak.status, "active");
+  assert.equal(state.kickBreak.status, "active");
+  assert.deepEqual(breakHits.filter((hit) => hit.time === 1.6), [
+    { track: "snare", time: 1.6 },
+    { track: "kick", time: 1.6 },
+  ], "both break schedulers must run on the shared boundary step");
+  assert.equal(state.snareBreak.stepsScheduled, 17, "SNARE continues its original roll without restarting");
+});
+
+test("cancelling BREAK KICK leaves BREAK SNARE running", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const breakHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (velocity !== undefined) breakHits.push({ track, time });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  state.snareBreak.bars = 2;
+
+  requestSnareBreak();
+  requestKickBreak();
+  scheduleStep(0, 0);
+  requestKickBreak();
+  assert.equal(state.kickBreak.status, "cancelRequested");
+  assert.equal(state.snareBreak.status, "active");
+  for (let step = 1; step < 16; step += 1) scheduleStep(step, step * 0.1);
+  scheduleStep(0, 1.6);
+
+  assert.equal(state.kickBreak.status, "idle");
+  assert.equal(state.snareBreak.status, "active");
+  assert.deepEqual(breakHits.filter((hit) => hit.time === 1.6), [{ track: "snare", time: 1.6 }]);
+});
+
+test("cancelling BREAK SNARE lets BREAK KICK finish its complete bar", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+  await engine.init();
+  const breakHits = [];
+  engine.scheduleDrum = (track, time, level, velocity) => {
+    if (velocity !== undefined) breakHits.push({ track, time });
+  };
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.breakMode = "ADD";
+  state.snareBreak.bars = 2;
+
+  requestSnareBreak();
+  requestKickBreak();
+  scheduleStep(0, 0);
+  requestSnareBreak();
+  assert.equal(state.snareBreak.status, "cancelRequested");
+  assert.equal(state.kickBreak.status, "active");
+  for (let step = 1; step < 15; step += 1) scheduleStep(step, step * 0.1);
+  assert.equal(state.kickBreak.status, "active", "KICK remains active through its final sixteenth");
+  scheduleStep(15, 1.5);
+  assert.equal(state.kickBreak.status, "idle", "KICK completes naturally after exactly one bar");
+  assert.equal(state.snareBreak.status, "cancelRequested", "SNARE waits independently for the next time 1");
+  assert.deepEqual(breakHits.filter((hit) => hit.track === "kick").map((hit) => Math.round(hit.time * 10)),
+    [0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15]);
+  scheduleStep(0, 1.6);
+  assert.equal(state.snareBreak.status, "idle");
+});
+
+test("independent break modes combine ADD and ONLY without muting either layer", async () => {
+  const cases = [
+    { snareMode: "ADD", kickMode: "ADD", normalPattern: true },
+    { snareMode: "ONLY", kickMode: "ADD", normalPattern: false },
+    { snareMode: "ADD", kickMode: "ONLY", normalPattern: false },
+  ];
+
+  for (const { snareMode, kickMode, normalPattern } of cases) {
+    const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep } = setup();
+    await engine.init();
+    const hits = [];
+    engine.scheduleDrum = (track, time, level, velocity) => {
+      if (level > 0) hits.push({ track, time, velocity });
+    };
+    engine.scheduleBass = () => {};
+    state.playing = true;
+    state.snareBreak.bars = 2;
+    state.breakMode = snareMode;
+    requestSnareBreak();
+    state.breakMode = kickMode;
+    requestKickBreak();
+    state.breakMode = snareMode === "ADD" ? "ONLY" : "ADD";
+    scheduleStep(0, 0);
+
+    assert.equal(state.snareBreak.activeMode, snareMode, "SNARE freezes its mode when armed");
+    assert.equal(state.kickBreak.activeMode, kickMode, "KICK freezes its mode when armed");
+    assert.deepEqual(hits.filter((hit) => hit.velocity !== undefined).map((hit) => hit.track), ["snare", "kick"],
+      "both temporary layers remain audible regardless of ONLY");
+    assert.equal(hits.some((hit) => hit.velocity === undefined), normalPattern,
+      normalPattern ? "two ADD layers retain the normal drum pattern" : "either ONLY layer suppresses only the normal pattern");
+  }
+});
+
+test("STOP resets both independent BREAK states", async () => {
+  const { state, engine, requestSnareBreak, requestKickBreak, scheduleStep, stopTransport } = setup();
+  await engine.init();
+  engine.scheduleDrum = () => {};
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  requestSnareBreak();
+  requestKickBreak();
+  scheduleStep(0, 0);
+  assert.equal(state.snareBreak.status, "active");
+  assert.equal(state.kickBreak.status, "armed");
+  assert.equal(state.kickBreak.waitForSnareLastBar, true);
+
+  stopTransport();
+  assert.equal(state.kickBreak.status, "idle");
+  assert.equal(state.snareBreak.status, "idle");
+  assert.equal(state.kickBreak.activeMode, null);
+  assert.equal(state.snareBreak.activeMode, null);
+  assert.equal(state.kickBreak.stepsScheduled, 0);
+  assert.equal(state.snareBreak.stepsScheduled, 0);
+  assert.equal(state.kickBreak.waitForSnareLastBar, false);
+});
+
+test("BREAK KICK and SNARE withstand repeated simultaneous 190 BPM cancellation without persistent resources", async () => {
+  const api = setup();
+  await api.engine.init();
+  const { state, engine, ctx, callbacks, requestSnareBreak, requestKickBreak, scheduleStep } = api;
+  engine.scheduleDrum = () => {};
+  engine.scheduleBass = () => {};
+  state.playing = true;
+  state.bpm = 190;
+  const nodeCount = ctx.created;
+  const timeoutCount = api.getTimeoutCount();
+  const drumPattern = JSON.stringify(state.drumPattern);
+
+  for (let cycle = 0; cycle < 200; cycle += 1) {
+    requestSnareBreak();
+    requestKickBreak();
+    scheduleStep(0, cycle);
+    assert.equal(state.snareBreak.status, "active");
+    assert.equal(state.kickBreak.status, "armed");
+    assert.equal(state.kickBreak.waitForSnareLastBar, true);
+    requestSnareBreak();
+    requestKickBreak();
+    for (let step = 1; step < 16; step += 1) scheduleStep(step, cycle + step * 0.001);
+    scheduleStep(0, cycle + 0.02);
+    assert.equal(state.snareBreak.status, "idle");
+    assert.equal(state.kickBreak.status, "idle");
+    for (const [id, callback] of [...callbacks]) { callbacks.delete(id); callback(cycle * 10); }
+  }
+
+  assert.equal(state.kickBreak.status, "idle");
+  assert.equal(state.snareBreak.status, "idle");
+  assert.equal(state.kickBreak.stepsScheduled, 0);
+  assert.equal(state.snareBreak.stepsScheduled, 0);
+  assert.equal(ctx.created, nodeCount);
+  assert.equal(api.getTimeoutCount(), timeoutCount, "break scheduling creates no interface timers");
+  assert.ok(callbacks.size <= 1, "only a possible visual RAF may remain");
+  assert.equal(JSON.stringify(state.drumPattern), drumPattern);
 });
 
 test("J-4 rebases live cutoff without a discontinuity during filter decay", async () => {

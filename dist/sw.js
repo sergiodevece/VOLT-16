@@ -1,8 +1,8 @@
 "use strict";
 
 const CACHE_PREFIX = `volt16:${self.registration.scope}:`;
-const CACHE_NAME = `${CACHE_PREFIX}shell-v19`;
-const APP_SHELL = ["./", "./index.html", "./styles.css?v=19", "./app.js?v=19", "./manifest.webmanifest", "./icon.svg"];
+const CACHE_NAME = `${CACHE_PREFIX}shell-v20`;
+const APP_SHELL = ["./", "./index.html", "./styles.css?v=20", "./app.js?v=20", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));

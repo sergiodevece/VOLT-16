@@ -12,7 +12,7 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" href="./icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./icon.svg" />
-    <link rel="stylesheet" href="./styles.css?v=19" />
+    <link rel="stylesheet" href="./styles.css?v=20" />
   </head>
   <body>
     <noscript>VOLT/16 necesita JavaScript para generar audio.</noscript>
@@ -320,23 +320,26 @@
           <section class="direct-break" aria-labelledby="directBreakTitle">
             <div class="direct-break-heading">
               <span>PERFORMANCE LAYER</span>
-              <h2 id="directBreakTitle">BREAK SNARE</h2>
+              <h2 id="directBreakTitle">BREAKS</h2>
             </div>
             <div class="direct-break-options">
-              <div class="direct-break-choice" role="radiogroup" aria-label="Modo de break de caja">
+              <div class="direct-break-choice" role="radiogroup" aria-label="Modo de los breaks de batería">
                 <span>MODO</span>
-                <button class="direct-option is-active" type="button" role="radio" aria-checked="true" data-snare-break-mode="ONLY">ONLY</button>
-                <button class="direct-option" type="button" role="radio" aria-checked="false" data-snare-break-mode="ADD">ADD</button>
+                <button class="direct-option is-active" type="button" role="radio" aria-checked="true" data-break-mode="ONLY">ONLY</button>
+                <button class="direct-option" type="button" role="radio" aria-checked="false" data-break-mode="ADD">ADD</button>
               </div>
               <div class="direct-break-choice" role="radiogroup" aria-label="Duración de break de caja">
-                <span>DURACIÓN</span>
+                <span>SNARE DURACIÓN</span>
                 <button class="direct-option" type="button" role="radio" aria-checked="false" data-snare-break-bars="1">1 BAR</button>
                 <button class="direct-option" type="button" role="radio" aria-checked="false" data-snare-break-bars="2">2 BARS</button>
                 <button class="direct-option is-active" type="button" role="radio" aria-checked="true" data-snare-break-bars="4">4 BARS</button>
                 <button class="direct-option" type="button" role="radio" aria-checked="false" data-snare-break-bars="8">8 BARS</button>
               </div>
             </div>
-            <button id="snareBreakButton" class="snare-break-button" type="button" aria-pressed="false"><span>BREAK SNARE</span><small>ARMAR</small></button>
+            <div class="direct-break-buttons">
+              <button id="kickBreakButton" class="performance-break-button kick-break-button" type="button" aria-pressed="false"><span>BREAK KICK</span><small>ARMAR</small></button>
+              <button id="snareBreakButton" class="performance-break-button snare-break-button" type="button" aria-pressed="false"><span>BREAK SNARE</span><small>ARMAR</small></button>
+            </div>
           </section>
           <p class="micro-help">Los mutes hacen fundido corto y mantienen el patrón, transporte y notas retenidas.</p>
         </section>
@@ -820,12 +823,12 @@
       </details>
 
       <footer>
-        <span>VOLT/16 · AUDIO r13.2.0</span>
+        <span>VOLT/16 · AUDIO r13.3.0</span>
         <span>16 STEPS · 4/4 · MONO BASS · 4 VOICE J-4</span>
       </footer>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=19"></script>
+  <script src="./app.js?v=20"></script>
   </body>
 </html>

@@ -183,8 +183,8 @@ const state = {
     pendingRootMidi: null,
     effectiveRootMidi: null,
   },
+  breakMode: "ONLY",
   snareBreak: {
-    mode: "ONLY",
     bars: 4,
     status: "idle",
     startTime: null,
@@ -192,6 +192,15 @@ const state = {
     stepsScheduled: 0,
     totalSteps: 0,
     activeMode: null,
+  },
+  kickBreak: {
+    status: "idle",
+    startTime: null,
+    startStep: null,
+    stepsScheduled: 0,
+    totalSteps: 0,
+    activeMode: null,
+    waitForSnareLastBar: false,
   },
   levels: {
     kick: 0.90,
@@ -274,9 +283,11 @@ const DIRECT_MUTE_CHANNELS = {
   bass: ["bass"],
   juno: ["juno"],
 };
-const SNARE_BREAK_STEPS_PER_BAR = 16;
+const BREAK_STEPS_PER_BAR = 16;
 const SNARE_BREAK_START_VELOCITY = 50 / 127;
 const SNARE_BREAK_TARGET_VELOCITY = 1;
+const KICK_BREAK_VELOCITY = 0.62;
+const KICK_BREAK_HIT_STEPS = new Set([0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15]);
 
 function isChannelMuted(id) {
   return Boolean(state.mutes[id]
@@ -3572,28 +3583,56 @@ function flushPlayhead(timestamp) {
   if (pendingPlayheadCount > 0) playheadAnimationFrame = window.requestAnimationFrame(flushPlayhead);
 }
 
-function resetSnareBreak() {
-  Object.assign(state.snareBreak, {
+function resetPerformanceBreak(performance) {
+  Object.assign(performance, {
     status: "idle", startTime: null, startStep: null, stepsScheduled: 0, totalSteps: 0, activeMode: null,
+  });
+  if ("waitForSnareLastBar" in performance) performance.waitForSnareLastBar = false;
+}
+
+function activatePerformanceBreak(performance, step, time) {
+  Object.assign(performance, {
+    status: "active", startTime: time, startStep: step, stepsScheduled: 0,
   });
 }
 
-function scheduleSnareBreakStep(step, time) {
+function updatePerformanceBreakTransitions(step, time) {
+  if (step % BREAK_STEPS_PER_BAR !== 0) return;
+  let changed = false;
+  const snareWasCancelled = state.snareBreak.status === "cancelRequested";
+  if (snareWasCancelled) {
+    resetPerformanceBreak(state.snareBreak);
+    changed = true;
+  } else if (state.snareBreak.status === "armed") {
+    activatePerformanceBreak(state.snareBreak, step, time);
+    changed = true;
+  }
+
+  if (state.kickBreak.status === "cancelRequested") {
+    resetPerformanceBreak(state.kickBreak);
+    changed = true;
+  } else if (state.kickBreak.status === "armed") {
+    const snareReachedLastBar = state.snareBreak.status === "active"
+      && state.snareBreak.stepsScheduled === state.snareBreak.totalSteps - BREAK_STEPS_PER_BAR;
+    const linkedSnareEnded = state.kickBreak.waitForSnareLastBar
+      && (snareWasCancelled || state.snareBreak.status === "idle");
+    if (!state.kickBreak.waitForSnareLastBar || snareReachedLastBar || linkedSnareEnded) {
+      state.kickBreak.waitForSnareLastBar = false;
+      activatePerformanceBreak(state.kickBreak, step, time);
+      changed = true;
+    }
+  }
+  if (changed) renderDirectControls();
+}
+
+function performanceBreakIsScheduling(performance) {
+  return performance.status === "active"
+    || (performance.status === "cancelRequested" && performance.startTime !== null);
+}
+
+function scheduleSnareBreakStep(time) {
   const performance = state.snareBreak;
-  if (performance.status === "armed") {
-    if (step % 4 !== 0) return { suppressPattern: false };
-    performance.status = "active";
-    performance.startTime = time;
-    performance.startStep = step;
-    performance.stepsScheduled = 0;
-    renderDirectControls();
-  }
-  if (performance.status === "cancelRequested" && step % 4 === 0) {
-    resetSnareBreak();
-    renderDirectControls();
-    return { suppressPattern: false };
-  }
-  if (performance.status !== "active" && performance.status !== "cancelRequested") return { suppressPattern: false };
+  if (!performanceBreakIsScheduling(performance)) return false;
 
   const progress = performance.totalSteps <= 1 ? 1 : performance.stepsScheduled / (performance.totalSteps - 1);
   const velocity = SNARE_BREAK_START_VELOCITY + (SNARE_BREAK_TARGET_VELOCITY - SNARE_BREAK_START_VELOCITY) * progress;
@@ -3601,15 +3640,58 @@ function scheduleSnareBreakStep(step, time) {
   performance.stepsScheduled += 1;
   const suppressPattern = performance.activeMode === "ONLY";
   if (performance.stepsScheduled >= performance.totalSteps) {
-    resetSnareBreak();
+    resetPerformanceBreak(performance);
     renderDirectControls();
   }
-  return { suppressPattern };
+  return suppressPattern;
+}
+
+function scheduleKickBreakStep(time) {
+  const performance = state.kickBreak;
+  if (!performanceBreakIsScheduling(performance)) return false;
+
+  const breakStep = performance.stepsScheduled;
+  if (KICK_BREAK_HIT_STEPS.has(breakStep)) engine.scheduleDrum("kick", time, 1, KICK_BREAK_VELOCITY);
+  performance.stepsScheduled += 1;
+  const suppressPattern = performance.activeMode === "ONLY";
+  if (performance.stepsScheduled >= performance.totalSteps) {
+    resetPerformanceBreak(performance);
+    renderDirectControls();
+  }
+  return suppressPattern;
+}
+
+function schedulePerformanceBreakStep(step, time) {
+  updatePerformanceBreakTransitions(step, time);
+  const suppressForSnare = scheduleSnareBreakStep(time);
+  const suppressForKick = scheduleKickBreakStep(time);
+  return { suppressPattern: suppressForSnare || suppressForKick };
+}
+
+function armPerformanceBreak(performance, totalSteps, waitForSnareLastBar = false) {
+  if (performance.status === "idle") {
+    Object.assign(performance, {
+      status: "armed", startTime: null, startStep: null, stepsScheduled: 0,
+      totalSteps, activeMode: state.breakMode,
+    });
+    if ("waitForSnareLastBar" in performance) performance.waitForSnareLastBar = waitForSnareLastBar;
+  } else if (performance.status === "armed" || performance.status === "active") {
+    performance.status = "cancelRequested";
+    if ("waitForSnareLastBar" in performance) performance.waitForSnareLastBar = false;
+  }
+}
+
+function kickShouldWaitForSnareLastBar() {
+  const performance = state.snareBreak;
+  if (performance.status !== "armed" && performance.status !== "active") return false;
+  if (performance.totalSteps !== 4 * BREAK_STEPS_PER_BAR && performance.totalSteps !== 8 * BREAK_STEPS_PER_BAR) return false;
+  return performance.status === "armed"
+    || performance.stepsScheduled <= performance.totalSteps - BREAK_STEPS_PER_BAR;
 }
 
 function scheduleStep(step, time) {
-  const snareBreak = scheduleSnareBreakStep(step, time);
-  if (!snareBreak.suppressPattern) {
+  const performanceBreak = schedulePerformanceBreakStep(step, time);
+  if (!performanceBreak.suppressPattern) {
     TRACKS.forEach(({ id }) => engine.scheduleDrum(id, time, state.drumPattern[id][step]));
   }
 
@@ -3798,7 +3880,8 @@ function stopTransport() {
   transportRequest += 1;
   state.playing = false;
   state.starting = false;
-  resetSnareBreak();
+  resetPerformanceBreak(state.snareBreak);
+  resetPerformanceBreak(state.kickBreak);
   engine.stopVoices();
   syncAllJunoKeyVisuals();
   if (schedulerTimer) window.clearInterval(schedulerTimer);
@@ -4638,8 +4721,8 @@ function renderDirectControls() {
     button.setAttribute("aria-pressed", String(muted));
     button.querySelector("span").textContent = muted ? "MUTE" : "ON";
   });
-  document.querySelectorAll("[data-snare-break-mode]").forEach((button) => {
-    const active = button.dataset.snareBreakMode === state.snareBreak.mode;
+  document.querySelectorAll("[data-break-mode]").forEach((button) => {
+    const active = button.dataset.breakMode === state.breakMode;
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-checked", String(active));
   });
@@ -4648,18 +4731,20 @@ function renderDirectControls() {
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-checked", String(active));
   });
-  const breakButton = document.getElementById("snareBreakButton");
-  if (breakButton) {
-    const status = state.snareBreak.status;
+  [["snareBreakButton", state.snareBreak], ["kickBreakButton", state.kickBreak]].forEach(([id, performance]) => {
+    const breakButton = document.getElementById(id);
+    if (!breakButton) return;
+    const { status } = performance;
     breakButton.classList.toggle("is-armed", status === "armed");
     breakButton.classList.toggle("is-active", status === "active");
     breakButton.classList.toggle("is-canceling", status === "cancelRequested");
     breakButton.setAttribute("aria-pressed", String(status !== "idle"));
-    breakButton.querySelector("small").textContent = status === "armed" ? "ARMADO · PRÓXIMO PASO"
+    breakButton.querySelector("small").textContent = status === "armed" && performance.waitForSnareLastBar ? "ARMED · LAST BAR"
+      : status === "armed" ? "ARMADO · PRÓXIMO COMPÁS"
       : status === "active" ? "ACTIVO · PULSA PARA CANCELAR"
         : status === "cancelRequested" ? "CANCELACIÓN PENDIENTE"
           : "ARMAR";
-  }
+  });
   const bassFollowButton = document.getElementById("bassFollowButton");
   if (bassFollowButton) {
     const follow = state.bassFollow;
@@ -4699,19 +4784,20 @@ function applyDirectControl(name, rawValue) {
 }
 
 function requestSnareBreak() {
-  const performance = state.snareBreak;
   if (!state.playing || !engine.ctx) {
     showToast("Inicia PLAY para armar BREAK SNARE.");
     return;
   }
-  if (performance.status === "idle") {
-    Object.assign(performance, {
-      status: "armed", startTime: null, startStep: null, stepsScheduled: 0,
-      totalSteps: performance.bars * SNARE_BREAK_STEPS_PER_BAR, activeMode: performance.mode,
-    });
-  } else if (performance.status === "armed" || performance.status === "active") {
-    performance.status = "cancelRequested";
+  armPerformanceBreak(state.snareBreak, state.snareBreak.bars * BREAK_STEPS_PER_BAR);
+  renderDirectControls();
+}
+
+function requestKickBreak() {
+  if (!state.playing || !engine.ctx) {
+    showToast("Inicia PLAY para armar BREAK KICK.");
+    return;
   }
+  armPerformanceBreak(state.kickBreak, BREAK_STEPS_PER_BAR, kickShouldWaitForSnareLastBar());
   renderDirectControls();
 }
 
@@ -4724,9 +4810,9 @@ function bindDirectControls() {
   document.querySelectorAll("[data-direct-mute]").forEach((button) => {
     button.addEventListener("click", () => toggleDirectMute(button.dataset.directMute));
   });
-  document.querySelectorAll("[data-snare-break-mode]").forEach((button) => {
+  document.querySelectorAll("[data-break-mode]").forEach((button) => {
     button.addEventListener("click", () => {
-      state.snareBreak.mode = button.dataset.snareBreakMode;
+      state.breakMode = button.dataset.breakMode;
       renderDirectControls();
     });
   });
@@ -4737,6 +4823,7 @@ function bindDirectControls() {
     });
   });
   document.getElementById("snareBreakButton")?.addEventListener("click", requestSnareBreak);
+  document.getElementById("kickBreakButton")?.addEventListener("click", requestKickBreak);
   document.getElementById("bassFollowButton")?.addEventListener("click", toggleBassFollow);
   renderDirectControls();
 }
@@ -5014,7 +5101,7 @@ function initialize() {
   });
 
   if ("serviceWorker" in navigator && location.protocol === "https:") {
-    navigator.serviceWorker.register("./sw.js?v=19").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=20").catch(() => {});
   }
 }
 
